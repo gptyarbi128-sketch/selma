@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+#
+# selma — a learning operating system
+#
+# Usage:
+#   selma init <subject>              Scaffold a new 6-week sprint
+#   selma scope <subject>             Open the scope template for the sprint
+#   selma session <subject>           Run today's 90-minute session (timed)
+#   selma log <subject>               Open today's daily log (no timer)
+#   selma review <subject>            Run the weekly synthesis flow
+#   selma cards <subject>             Drill flashcards (random 10)
+#   selma status [<subject>]          Show sprint progress
+#   selma help                        Show this help
+#
+# Environment:
+#   SELMA_HOME    Repo root (auto-detected if run from inside the repo)
+#   EDITOR        Editor used to open templates (default: vi)
+
+set -euo pipefail
+
+# ---------- Locate repo root ----------
+if [[ -n "${SELMA_HOME:-}" ]]; then
+  ROOT="$SELMA_HOME"
+else
+  # Walk up from the script's location to find the repo root (containing docs/ + templates/)
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+fi
+
+TEMPLATES="$ROOT/templates"
+SUBJECTS="$ROOT/subjects"
+EDITOR="${EDITOR:-vi}"
+
+mkdir -p "$SUBJECTS"
+
+# ---------- Helpers ----------
+
+die() { echo "selma: $*" >&2; exit 1; }
+
+require_subject() {
+  [[ $# -ge 1 ]] || die "subject required. e.g. 'selma $0_CMD supply-chain'"
+}
+
+slugify() {
+  echo "$1" | tr '[:upper:]' '[:lower:]' | tr ' ' '-' | tr -cd 'a-z0-9-'
+}
+
+subject_dir() {
+  echo "$SUBJECTS/$(slugify "$1")"
+}
+
+today() { date +%Y-%m-%d; }
+
+render_template() {
+  # render_template <template_file> <output_file> KEY1=VAL1 KEY2=VAL2 ...
+  local tpl="$1"; shift
+  local out="$1"; shift
+  cp "$tpl" "$out"
+  for kv in "$@"; do
+    local key="${kv%%=*}"
+    local val="${kv#*=}"
+    # Use a delimiter unlikely to appear in values
+    sed -i.bak "s|{{$key}}|$val|g" "$out" && rm -f "$out.bak"
+  done
+}
+
+day_num() {
+  # Days since sprint start (1-indexed)
+  local sdir="$1"
+  local meta="$sdir/.sprint"
+  [[ -f "$meta" ]] || { echo "?"; return; }
+  local start_epoch now_epoch days
+  start_epoch=$(date -d "$(grep '^start=' "$meta" | cut -d= -f2)" +%s 2>/dev/null \
+              || date -j -f "%Y-%m-%d" "$(grep '^start=' "$meta" | cut -d= -f2)" +%s 2>/dev/null)
+  now_epoch=$(date +%s)
+  days=$(( (now_epoch - start_epoch) / 86400 + 1 ))
+  echo "$days"
+}
+
+countdown() {
+  # countdown <seconds> <label>
+  local secs="$1" label="$2"
+  local end=$(( $(date +%s) + secs ))
+  while [[ $(date +%s) -lt $end ]]; do
+    local left=$(( end - $(date +%s) ))
+    local m=$(( left / 60 )) s=$(( left % 60 ))
+    printf "\r  [%-7s] %02d:%02d remaining   " "$label" "$m" "$s"
+    sleep 1
+  done
+  printf "\r  [%-7s] DONE          \n" "$label"
+  # Try to ring the terminal bell + macOS/Linux notify
+  printf '\a'
+  command -v say >/dev/null 2>&1 && say "$label phase complete" >/dev/null 2>&1 &
+  command -v notify-send >/dev/null 2>&1 && notify-send "SELMA" "$label phase complete" >/dev/null 2>&1 || true
+}
+
+prompt() {
+  # prompt <message>; pauses until user hits enter
+  read -r -p "  > $1 [press enter to continue] " _ || true
+}
+
+# ---------- Commands ----------
+
+cmd_init() {
+  require_subject "$@"
+  local subj="$1"
+  local slug; slug="$(slugify "$subj")"
+  local sdir; sdir="$(subject_dir "$subj")"
+
+  [[ ! -d "$sdir" ]] || die "sprint '$slug' already exists at $sdir"
+
+  mkdir -p "$sdir/daily" "$sdir/weekly-reviews"
+
+  render_template "$TEMPLATES/scope.md" "$sdir/00-scope.md" \
+    "SUBJECT=$subj"
+  render_template "$TEMPLATES/flashcard.md" "$sdir/flashcards.md" \
+    "SUBJECT=$subj"
+  render_template "$TEMPLATES/final-artifact.md" "$sdir/final-artifact.md" \
+    "SUBJECT=$subj"
+
+  cat > "$sdir/.sprint" <<EOF
+subject=$subj
+slug=$slug
+start=$(today)
+EOF
+
+  echo "✓ Sprint scaffolded at: $sdir"
+  echo
+  echo "Next steps:"
+  echo "  1. selma scope $slug      # fill in the Day-0 scope (~60 min)"
+  echo "  2. selma session $slug    # run today's 90-minute session"
+}
+
+cmd_scope() {
+  require_subject "$@"
+  local sdir; sdir="$(subject_dir "$1")"
+  [[ -d "$sdir" ]] || die "no sprint at $sdir. Run: selma init \"$1\""
+  "$EDITOR" "$sdir/00-scope.md"
+}
+
+cmd_log() {
+  require_subject "$@"
+  local sdir; sdir="$(subject_dir "$1")"
+  [[ -d "$sdir" ]] || die "no sprint at $sdir. Run: selma init \"$1\""
+  local log="$sdir/daily/$(today).md"
+  if [[ ! -f "$log" ]]; then
+    render_template "$TEMPLATES/daily-log.md" "$log" \
+      "DATE=$(today)" \
+      "SUBJECT=$1" \
+      "DAY_NUM=$(day_num "$sdir")"
+  fi
+  "$EDITOR" "$log"
+}
+
+cmd_session() {
+  require_subject "$@"
+  local subj="$1"
+  local sdir; sdir="$(subject_dir "$subj")"
+  [[ -d "$sdir" ]] || die "no sprint at $sdir. Run: selma init \"$subj\""
+
+  local log="$sdir/daily/$(today).md"
+  if [[ ! -f "$log" ]]; then
+    render_template "$TEMPLATES/daily-log.md" "$log" \
+      "DATE=$(today)" \
+      "SUBJECT=$subj" \
+      "DAY_NUM=$(day_num "$sdir")"
+  fi
+
+  echo "═══════════════════════════════════════════════════════════"
+  echo "  SELMA SESSION — $subj — day $(day_num "$sdir") of 42"
+  echo "  Log: $log"
+  echo "═══════════════════════════════════════════════════════════"
+  echo
+  echo "  Phone in another room. One tab. One source. Water on desk."
+  prompt "ready?"
+
+  echo; echo "▶ PRIME (5 min)"
+  echo "  - Re-answer yesterday's open question from memory."
+  echo "  - Drill 5 flashcards."
+  countdown 300 "PRIME"
+
+  echo; echo "▶ EXPOSE (50 min)"
+  echo "  - Active intake. One source. Summarize every 10–15 min."
+  echo "  - Mark anything you don't understand with '?'."
+  countdown 3000 "EXPOSE"
+
+  echo; echo "▶ ENCODE (20 min)"
+  echo "  - Close the source. Write the 150-word explainer."
+  echo "  - Generate 3–5 flashcards."
+  echo "  - Write tomorrow's seed question."
+  countdown 1200 "ENCODE"
+
+  echo; echo "▶ APPLY (10 min)"
+  echo "  - Use the concept right now, in the real world."
+  countdown 600 "APPLY"
+
+  echo; echo "▶ CLOSE (5 min)"
+  echo "  - Fill in the daily log. Note quality, blockers, skips."
+  echo "  - Pre-cache tomorrow's source."
+  countdown 300 "CLOSE"
+
+  echo
+  echo "═══════════════════════════════════════════════════════════"
+  echo "  Session complete. Opening daily log to finalize."
+  echo "═══════════════════════════════════════════════════════════"
+  sleep 1
+  "$EDITOR" "$log"
+}
+
+cmd_review() {
+  require_subject "$@"
+  local sdir; sdir="$(subject_dir "$1")"
+  [[ -d "$sdir" ]] || die "no sprint at $sdir. Run: selma init \"$1\""
+
+  local week_num
+  week_num=$(( ( $(day_num "$sdir") + 6 ) / 7 ))
+  local rfile="$sdir/weekly-reviews/week-$(printf '%02d' "$week_num").md"
+  if [[ ! -f "$rfile" ]]; then
+    render_template "$TEMPLATES/weekly-review.md" "$rfile" \
+      "WEEK_NUM=$week_num" \
+      "SUBJECT=$1" \
+      "DATE=$(today)"
+  fi
+
+  echo "▶ Weekly review — week $week_num"
+  echo "  Re-read this week's daily logs first:"
+  ls -1 "$sdir/daily/" 2>/dev/null | tail -n 7 | sed 's/^/    /' || true
+  prompt "ready to write the review?"
+  "$EDITOR" "$rfile"
+}
+
+cmd_cards() {
+  require_subject "$@"
+  local sdir; sdir="$(subject_dir "$1")"
+  [[ -d "$sdir" ]] || die "no sprint at $sdir. Run: selma init \"$1\""
+  local cards="$sdir/flashcards.md"
+  [[ -f "$cards" ]] || die "no flashcards file at $cards"
+
+  # Extract Q/A pairs and sample 10 at random
+  local tmp; tmp="$(mktemp)"
+  awk '
+    /^Q:/ { q=$0; next }
+    /^A:/ { print q "|" $0 }
+  ' "$cards" > "$tmp"
+
+  local count; count=$(wc -l < "$tmp" | tr -d ' ')
+  if [[ "$count" -eq 0 ]]; then
+    echo "No flashcards yet in $cards. Add some during ENCODE."
+    rm -f "$tmp"; return
+  fi
+
+  echo "▶ Drilling 10 random cards (of $count)"
+  echo
+  shuf -n 10 "$tmp" 2>/dev/null || sort -R "$tmp" | head -n 10 | while IFS='|' read -r q a; do
+    echo "  $q"
+    read -r -p "  (your answer in your head, then enter to reveal)... " _ || true
+    echo "  $a"
+    echo
+  done
+  rm -f "$tmp"
+}
+
+cmd_status() {
+  if [[ $# -ge 1 ]]; then
+    local sdir; sdir="$(subject_dir "$1")"
+    [[ -d "$sdir" ]] || die "no sprint at $sdir"
+    local sessions; sessions=$(ls -1 "$sdir/daily/" 2>/dev/null | wc -l | tr -d ' ')
+    local cards; cards=$(grep -c '^Q:' "$sdir/flashcards.md" 2>/dev/null || true); cards="${cards:-0}"
+    local reviews; reviews=$(ls -1 "$sdir/weekly-reviews/" 2>/dev/null | wc -l | tr -d ' ')
+    echo "Sprint:   $1"
+    echo "Day:      $(day_num "$sdir") / 42"
+    echo "Sessions: $sessions"
+    echo "Cards:    $cards"
+    echo "Reviews:  $reviews"
+  else
+    echo "All sprints:"
+    for d in "$SUBJECTS"/*/; do
+      [[ -d "$d" ]] || continue
+      local name; name="$(basename "$d")"
+      echo "  - $name (day $(day_num "$d") / 42)"
+    done
+  fi
+}
+
+cmd_help() {
+  sed -n '3,17p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+# ---------- Dispatch ----------
+[[ $# -ge 1 ]] || { cmd_help; exit 0; }
+
+CMD="$1"; shift
+case "$CMD" in
+  init)    cmd_init    "$@" ;;
+  scope)   cmd_scope   "$@" ;;
+  session) cmd_session "$@" ;;
+  log)     cmd_log     "$@" ;;
+  review)  cmd_review  "$@" ;;
+  cards)   cmd_cards   "$@" ;;
+  status)  cmd_status  "$@" ;;
+  help|-h|--help) cmd_help ;;
+  *)       die "unknown command: $CMD. Try: selma help" ;;
+esac
